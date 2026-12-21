@@ -1,6 +1,8 @@
 import base64
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -84,6 +86,33 @@ class ImagegenMcpTests(unittest.TestCase):
         self.assertEqual(initialized["result"]["protocolVersion"], "2025-03-26")
         listed = target.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual([x["name"] for x in listed["result"]["tools"]], ["generate_image"])
+
+    def test_stdio_server_reads_and_writes_unicode_as_utf8(self):
+        script = r'''import json, sys
+import imagegen_mcp as target
+def fake_generate(prompt, size, output_path):
+    return {
+        "prompt": prompt, "image_bytes": b"x", "format": "PNG", "path": "x.png",
+        "dimensions": (1, 1), "bytes": 1, "sha256": "x",
+        "model_requested": target.MODEL, "model_reported": target.MODEL,
+    }
+target.generate_image = fake_generate
+target.serve()
+'''
+        prompt = "一只橘猫正在抓一只灰色小老鼠。"
+        request = {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "generate_image", "arguments": {"prompt": prompt}},
+        }
+        raw_request = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
+        completed = subprocess.run(
+            [sys.executable, "-c", script], input=raw_request, capture_output=True,
+            cwd=Path(target.__file__).resolve().parent, timeout=10,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8", errors="replace"))
+        response = json.loads(completed.stdout.decode("utf-8"))
+        summary = json.loads(response["result"]["content"][0]["text"])
+        self.assertEqual(summary["prompt"], prompt)
 
     def test_one_validated_image_saved_and_returned(self):
         session = FakeSession(generated={"model": target.MODEL, "data": [{"b64_json": png_b64()}]})

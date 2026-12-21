@@ -264,6 +264,13 @@ def handle(message: dict) -> dict | None:
 
 
 def serve() -> None:
+    # Codex sends MCP stdio frames as UTF-8. Python on Windows can otherwise
+    # bind these streams to the active legacy console code page (often GBK),
+    # corrupting non-ASCII tool arguments before JSON parsing.
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="strict")
     for line in sys.stdin:
         try:
             message = json.loads(line)

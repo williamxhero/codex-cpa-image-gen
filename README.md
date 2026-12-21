@@ -6,6 +6,7 @@
 - 未提供 `output_path` 时，文件保存到 `$CODEX_HOME/generated_images/`。提供 `output_path` 时，它是本机本地绝对或相对路径，相对路径以 MCP 进程工作目录为基准。路径必须以 `.png`、`.jpg`、`.jpeg` 或 `.webp` 结尾，父目录会按需创建。
 - 工具返回绝对文件路径、格式、尺寸、SHA-256 和可直接嵌入的 Markdown。CPA 请求错误与本地保存错误会分别报告。
 - 工具返回图片和 Markdown 嵌入行。启用并信任可选的 Codex 钩子后，回复漏图时会要求助手补上预览。
+- 项目资产应在调用时传入最终 `output_path`，由 MCP 直接保存到目标文件。不要先保存到默认目录，再由 Agent 复制到项目目录。
 
 ## 接入 Codex
 

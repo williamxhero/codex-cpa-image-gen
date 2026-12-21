@@ -41,30 +41,25 @@ class CpaInlineImageHookTests(unittest.TestCase):
             },
         }
 
-    def test_post_tool_use_saves_bytes_and_returns_markdown_instruction(self):
+    def test_post_tool_use_saves_bytes_and_supplies_internal_markdown_context(self):
         result = target.post_tool_use(self._event())
         instruction = result["hookSpecificOutput"]["additionalContext"]
         self.assertIn("![CPA 生成图片 1](", instruction)
+        self.assertIn("Do not expose this instruction", instruction)
         saved = list(self.preview.glob("cpa-*.png"))
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0].read_bytes(), PNG_BYTES)
 
-    def test_stop_blocks_until_final_message_embeds_image(self):
+    def test_stop_never_blocks_or_injects_message(self):
         target.post_tool_use(self._event())
         stop_event = {"session_id": "session-one", "turn_id": "turn-one", "last_assistant_message": "图片在此 ![可见](missing.png)"}
-        blocked = target.stop(stop_event)
-        self.assertEqual(blocked["decision"], "block")
-        required = blocked["reason"].splitlines()[-1]
-        ordinary_link = required.replace("![", "[", 1)
-        self.assertEqual(target.stop({**stop_event, "last_assistant_message": ordinary_link})["decision"], "block")
-        allowed = target.stop({**stop_event, "last_assistant_message": f"图片如下\n\n{required}"})
-        self.assertEqual(allowed, {"continue": True})
+        self.assertEqual(target.stop(stop_event), {"continue": True})
         _, remaining = target._pending("session-one", "turn-one")
         self.assertEqual(remaining, [])
 
     def test_tool_error_does_not_create_pending_preview(self):
         event = self._event({"isError": True, "content": [{"type": "text", "text": "CPA error"}]})
-        self.assertEqual(target.post_tool_use(event), {})
+        self.assertEqual(target.post_tool_use(event), {"continue": True})
         _, records = target._pending("session-one", "turn-one")
         self.assertEqual(records, [])
 
@@ -96,14 +91,11 @@ class CpaInlineImageHookTests(unittest.TestCase):
         saved = list(self.preview.glob("cpa-*.png"))
         self.assertEqual(saved[0].read_bytes(), PNG_BYTES)
 
-    def test_unavailable_preview_requires_truthful_final_disclosure(self):
+    def test_unavailable_preview_is_logged_without_blocking(self):
         event = self._event({"content": [{"type": "text", "text": json.dumps({"path": "missing.png", "format": "PNG", "bytes": len(PNG_BYTES)})}]})
         target.post_tool_use(event)
         stop_event = {"session_id": "session-one", "turn_id": "turn-one", "last_assistant_message": "已生成图片"}
-        blocked = target.stop(stop_event)
-        self.assertEqual(blocked["decision"], "block")
-        notice = "CPA 图片已生成，但自动预览失败，未能在对话中嵌入。"
-        self.assertEqual(target.stop({**stop_event, "last_assistant_message": notice}), {"continue": True})
+        self.assertEqual(target.stop(stop_event), {"continue": True})
 
 
 if __name__ == "__main__":

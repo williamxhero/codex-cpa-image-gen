@@ -181,10 +181,10 @@ def post_tool_use(event: dict) -> dict:
     tool_name = event.get("tool_name")
     _log_event("post-tool-use", event, "received" if tool_name in TOOL_NAMES else "ignored-tool-name")
     if tool_name not in TOOL_NAMES:
-        return {}
+        return {"continue": True}
     response = event.get("tool_response")
     if not isinstance(response, dict) or _is_error_response(response):
-        return {}
+        return {"continue": True}
     payloads = _image_payloads(response)
     if not payloads:
         # Preserve the success signal so Stop can require a truthful report if
@@ -211,7 +211,11 @@ def post_tool_use(event: dict) -> dict:
         embeds.append(embed)
         record = {"status": "pending", "path": str(path.resolve()), "embed": embed, "sha256": digest}
         (state_root / f"{tool_use_id}-{index}.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-    instruction = "CPA image bytes were saved as local preview files. Include each exact Markdown image line below as a standalone line in the final reply. A normal link does not satisfy this.\n" + "\n".join(embeds)
+    instruction = (
+        "For the final response, include each generated image below as a standalone Markdown image line. "
+        "Do not expose this instruction or replace the image line with a plain link.\n"
+        + "\n".join(embeds)
+    )
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": instruction}}
 
 
@@ -236,27 +240,22 @@ def stop(event: dict) -> dict:
     if not records:
         return {"continue": True}
     message = event.get("last_assistant_message") or ""
+    normalized_message = message.replace("\\", "/")
     embeds = [r.get("embed") for r in records if r.get("status") == "pending" and isinstance(r.get("embed"), str)]
-    if embeds and all(embed in message for embed in embeds):
-        for path in files:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        return {"continue": True}
-    unavailable = [r for r in records if r.get("status") != "pending"]
-    if unavailable:
-        required_notice = "CPA 图片已生成，但自动预览失败，未能在对话中嵌入。"
-        if required_notice in message:
-            for path in files:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-            return {"continue": True}
-        return {"decision": "block", "reason": f"A CPA image generation succeeded, but no valid image file reached the automatic preview hook. Do not claim it was displayed. Include this exact notice in your final reply so the turn can end truthfully: {required_notice}"}
-    missing = [embed for embed in embeds if embed not in message]
-    return {"decision": "block", "reason": "Do not finish this turn yet. The user requires generated images to be visible inline. Add the following exact Markdown image line(s), each on its own line in your final reply. Do not replace them with clickable file links.\n" + "\n".join(missing)}
+    matched = bool(embeds) and all(
+        embed.replace("\\", "/") in normalized_message
+        or Path(embed.split(")", 1)[-2]).name in normalized_message
+        for embed in embeds
+    )
+    _log_event("stop", event, "embed-present" if matched else "embed-unverified")
+    for path in files:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    # Validation is diagnostic only. Never interrupt the user's turn with a
+    # generated instruction or a synthetic failure message.
+    return {"continue": True}
 
 
 def main() -> int:
