@@ -100,6 +100,13 @@ class ImagegenMcpTests(unittest.TestCase):
             self.assertEqual(session.post_calls[0][1]["json"]["model"], target.MODEL)
             self.assertEqual(session.post_calls[0][1]["json"]["n"], 1)
 
+    def test_prompt_is_sent_without_semantic_rewriting(self):
+        session = FakeSession(generated={"model": target.MODEL, "data": [{"b64_json": png_b64()}]})
+        prompt = "  保留前后空白和中文 prompt  直接发送  "
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
+            target.generate_image(prompt, output_path=str(Path(tmp) / "image.png"))
+        self.assertEqual(session.post_calls[0][1]["json"]["prompt"], prompt)
+
     def test_unavailable_route_sends_no_generation(self):
         session = FakeSession(models=[{"id": "another-model"}])
         with patch.object(target, "_session", return_value=session):
@@ -121,7 +128,22 @@ class ImagegenMcpTests(unittest.TestCase):
             dest.write_bytes(b"keep")
             with self.assertRaisesRegex(target.ToolError, "not overwritten"):
                 target.generate_image("A red circle", output_path=str(dest))
+            self.assertEqual(session.get_calls, [])
+            self.assertEqual(session.post_calls, [])
             self.assertEqual(dest.read_bytes(), b"keep")
+
+    def test_invalid_output_path_is_rejected_before_route_or_request(self):
+        session = FakeSession()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
+            with self.assertRaisesRegex(target.ToolError, "must end in"):
+                target.generate_image("A red circle", output_path=str(Path(tmp) / "image"))
+        self.assertEqual(session.get_calls, [])
+        self.assertEqual(session.post_calls, [])
+
+    def test_http_error_reports_request_stage_and_service_detail(self):
+        response = FakeResponse({"error": {"message": "prompt rejected"}}, status=400)
+        with self.assertRaisesRegex(target.ToolError, "CPA image request failed with HTTP 400: prompt rejected"):
+            target._json_response(response, "CPA image request")
 
     def test_invalid_size_is_rejected_before_route_or_request(self):
         session = FakeSession()

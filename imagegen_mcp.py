@@ -53,24 +53,37 @@ def _session() -> requests.Session:
     return session
 
 
-def _json_response(response: requests.Response) -> dict:
+def _json_response(response: requests.Response, stage: str = "CPA request") -> dict:
     if response.status_code < 200 or response.status_code >= 300:
         if response.status_code in (401, 403):
-            raise ToolError(f"CPA authentication failed (HTTP {response.status_code}). Check that CPA_KEY is current and authorized.")
-        raise ToolError(f"CPA returned HTTP {response.status_code}.")
+            raise ToolError(f"{stage} authentication failed with HTTP {response.status_code}. Check that CPA_KEY is current and authorized.")
+        detail = ""
+        try:
+            payload = response.json()
+        except (ValueError, requests.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict):
+                message = error.get("message") or error.get("detail") or error.get("code")
+                if isinstance(message, str) and message.strip():
+                    detail = f": {message.strip()}"
+            elif isinstance(error, str) and error.strip():
+                detail = f": {error.strip()}"
+        raise ToolError(f"{stage} failed with HTTP {response.status_code}{detail}.")
     try:
         value = response.json()
     except (ValueError, requests.JSONDecodeError):
-        raise ToolError("CPA returned an invalid JSON response.") from None
+        raise ToolError(f"{stage} returned an invalid JSON response.") from None
     if not isinstance(value, dict):
-        raise ToolError("CPA returned an unexpected response format.")
+        raise ToolError(f"{stage} returned an unexpected response format.")
     return value
 
 
 def _check_route(session: requests.Session, base_url: str) -> None:
     try:
         with session.get(base_url + "/v1/models", timeout=(5, 15), allow_redirects=False) as response:
-            payload = _json_response(response)
+            payload = _json_response(response, "CPA route check")
     except requests.RequestException:
         raise ToolError("Could not check the local CPA model route. No image request was sent.") from None
     models = payload.get("data")
@@ -80,19 +93,35 @@ def _check_route(session: requests.Session, base_url: str) -> None:
         raise ToolError(f"Local CPA does not currently advertise {MODEL}. No image request was sent.")
 
 
-def _output_path(value: str | None, image_format: str) -> Path:
+def _validate_output_path(value: str | None) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ToolError("output_path must be a non-empty local path when provided.")
+    path = Path(value).expanduser()
+    if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise ToolError("output_path must end in .png, .jpg, .jpeg, or .webp.")
+    if path.exists():
+        raise ToolError("The output path already exists. The image request was not sent and the existing file was not overwritten.")
+    return path
+
+
+def _output_path(value: Path | None, image_format: str) -> Path:
     extensions = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
     if image_format not in extensions:
         raise ToolError("CPA returned an unsupported image format.")
     if value:
-        path = Path(value).expanduser()
+        path = value
         if path.suffix.lower() not in {extensions[image_format], ".jpeg" if image_format == "JPEG" else ""}:
             raise ToolError("The requested output path extension does not match the returned image format.")
     else:
         home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = home / "generated_images" / f"cpa-image-{stamp}{extensions[image_format]}"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ToolError(f"Image saving failed while creating the output directory: {error}") from None
     return path
 
 
@@ -102,8 +131,7 @@ def generate_image(prompt: str, size: str = DEFAULT_SIZE, output_path: str | Non
         raise ToolError("prompt must be non-empty text no longer than 20,000 characters.")
     if size not in ALLOWED_SIZES:
         raise ToolError("size must be auto, 1024x1024, 1024x1536, or 1536x1024.")
-    if output_path is not None and (not isinstance(output_path, str) or not output_path.strip()):
-        raise ToolError("output_path must be a non-empty path when provided.")
+    destination = _validate_output_path(output_path)
 
     base_url = _base_url()
     session = _session()
@@ -111,10 +139,10 @@ def generate_image(prompt: str, size: str = DEFAULT_SIZE, output_path: str | Non
     try:
         with session.post(
             base_url + "/v1/images/generations",
-            json={"model": MODEL, "prompt": prompt.strip(), "n": 1, "size": size},
+            json={"model": MODEL, "prompt": prompt, "n": 1, "size": size},
             timeout=(5, 420), allow_redirects=False,
         ) as response:
-            payload = _json_response(response)
+            payload = _json_response(response, "CPA image request")
     except requests.Timeout:
         raise ToolError("Image request outcome is unknown after a timeout. Do not retry automatically.") from None
     except requests.RequestException:
@@ -137,16 +165,16 @@ def generate_image(prompt: str, size: str = DEFAULT_SIZE, output_path: str | Non
     except Exception:
         raise ToolError("The returned image could not be decoded and validated. Do not retry automatically.") from None
 
-    path = _output_path(output_path, image_format)
+    path = _output_path(destination, image_format)
     try:
         with path.open("xb") as file:
             file.write(raw)
             file.flush()
             os.fsync(file.fileno())
     except FileExistsError:
-        raise ToolError("The output path already exists. The generated image was not overwritten. Do not retry automatically.") from None
-    except OSError:
-        raise ToolError("The image was generated, but saving it failed. Do not retry automatically.") from None
+        raise ToolError("Image saving failed because the output path already exists. The generated image was not overwritten. Do not retry automatically.") from None
+    except OSError as error:
+        raise ToolError(f"Image saving failed: {error}. Do not retry automatically.") from None
 
     return {
         "path": str(path.resolve()), "format": image_format, "dimensions": dimensions,
@@ -162,8 +190,11 @@ TOOL = {
     "description": (
         "Generate exactly one image through the local CPA route using gpt-image-2.6-flare. "
         "Reads the endpoint from CPA_BASE_URL and credentials from CPA_KEY, supplied through MCP server environment settings. "
-        "Checks GET /v1/models first, sends one request, validates and saves the returned bitmap "
-        "under CODEX_HOME/generated_images by default, and returns the image for inline display. "
+        "Passes the supplied prompt to CPA unchanged, checks GET /v1/models first, sends one request, "
+        "validates and saves the returned bitmap under CODEX_HOME/generated_images by default. "
+        "An output_path is a local absolute or relative destination path, resolved from the MCP process working directory. "
+        "The parent directory is created when needed, and existing files are never overwritten. "
+        "The result identifies request failures separately from local saving failures and returns the image for inline display. "
         "On success, copy the returned chat_embed Markdown image line verbatim into the final assistant reply "
         "so the image is directly visible in chat. Never retries or changes endpoints/models. "
         "Use when the user asks for CPA image generation."
@@ -173,7 +204,7 @@ TOOL = {
         "properties": {
             "prompt": {"type": "string", "description": "The complete image-generation prompt."},
             "size": {"type": "string", "enum": sorted(ALLOWED_SIZES), "default": DEFAULT_SIZE},
-            "output_path": {"type": "string", "description": "Optional destination file. Existing files are never overwritten."},
+            "output_path": {"type": "string", "description": "Optional local absolute or relative destination ending in .png, .jpg, .jpeg, or .webp. Relative paths resolve from the MCP process working directory. Parent directories are created when needed. Existing files are never overwritten."},
         },
         "required": ["prompt"],
     },

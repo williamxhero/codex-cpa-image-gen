@@ -18,6 +18,11 @@ IMAGE_MIME_EXT = {
     "image/jpeg": (".jpg", b"\xff\xd8\xff"),
     "image/webp": (".webp", b"RIFF"),
 }
+TOOL_NAMES = {
+    "mcp__cpa_image_gen__generate_image",
+    "cpa_image_gen/generate_image",
+}
+# Backward-compatible canonical name for callers and tests.
 TOOL_NAME = "mcp__cpa_image_gen__generate_image"
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -35,6 +40,30 @@ def _state_root() -> Path:
 def _preview_root() -> Path:
     temp = Path(os.environ.get("TEMP") or os.environ.get("TMP") or str(Path.home() / "AppData/Local/Temp"))
     return temp / "codex-cpa-inline-previews"
+
+
+def _event_log_path() -> Path:
+    return _state_root() / "hook-events.jsonl"
+
+
+def _log_event(action: str, event: dict, outcome: str | None = None) -> None:
+    """Record hook dispatch without recording prompts, image bytes, or credentials."""
+    try:
+        path = _event_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "action": action,
+            "tool_name": event.get("tool_name"),
+            "session_id": event.get("session_id"),
+            "turn_id": event.get("turn_id"),
+            "tool_use_id": event.get("tool_use_id"),
+        }
+        if outcome is not None:
+            record["outcome"] = outcome
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _json_text_blocks(response: object) -> list[dict]:
@@ -149,7 +178,9 @@ def _save_unavailable(event: dict, reason: str) -> None:
 
 
 def post_tool_use(event: dict) -> dict:
-    if event.get("tool_name") != TOOL_NAME:
+    tool_name = event.get("tool_name")
+    _log_event("post-tool-use", event, "received" if tool_name in TOOL_NAMES else "ignored-tool-name")
+    if tool_name not in TOOL_NAMES:
         return {}
     response = event.get("tool_response")
     if not isinstance(response, dict) or _is_error_response(response):
@@ -234,6 +265,7 @@ def main() -> int:
         if not isinstance(event, dict):
             return 0
         action = sys.argv[1] if len(sys.argv) > 1 else ""
+        _log_event(action, event, "dispatch")
         result = post_tool_use(event) if action == "post-tool-use" else stop(event) if action == "stop" else {}
         if result:
             sys.stdout.write(json.dumps(result, ensure_ascii=False))

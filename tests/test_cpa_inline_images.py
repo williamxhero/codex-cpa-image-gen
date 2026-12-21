@@ -68,6 +68,25 @@ class CpaInlineImageHookTests(unittest.TestCase):
         _, records = target._pending("session-one", "turn-one")
         self.assertEqual(records, [])
 
+    def test_short_server_tool_name_is_accepted(self):
+        event = self._event()
+        event["tool_name"] = "cpa_image_gen/generate_image"
+        result = target.post_tool_use(event)
+        self.assertIn("![CPA 生成图片 1]", result["hookSpecificOutput"]["additionalContext"])
+
+    def test_dispatch_log_records_tool_name_without_prompt(self):
+        event = self._event()
+        with patch("sys.argv", ["cpa_inline_images.py", "post-tool-use"]), patch(
+            "sys.stdin"
+        ) as stdin:
+            stdin.read.return_value = json.dumps(event)
+            self.assertEqual(target.main(), 0)
+        log = target._event_log_path()
+        self.assertTrue(log.is_file())
+        record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(record["tool_name"], target.TOOL_NAME)
+        self.assertNotIn("prompt", record)
+
     def test_saved_file_fallback_is_copied_to_temporary_preview(self):
         source = Path(self.temp.name) / "source.png"
         source.write_bytes(PNG_BYTES)
