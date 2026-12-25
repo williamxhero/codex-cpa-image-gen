@@ -19,11 +19,11 @@ IMAGE_MIME_EXT = {
     "image/webp": (".webp", b"RIFF"),
 }
 TOOL_NAMES = {
-    "mcp__cpa_image_gen__generate_image",
-    "cpa_image_gen/generate_image",
+    "mcp__image_gen_cpa__generate_image",
+    "image_gen_cpa/generate_image",
 }
 # Backward-compatible canonical name for callers and tests.
-TOOL_NAME = "mcp__cpa_image_gen__generate_image"
+TOOL_NAME = "mcp__image_gen_cpa__generate_image"
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 RETENTION_SECONDS = 7 * 24 * 60 * 60
 

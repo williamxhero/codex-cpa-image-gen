@@ -1,0 +1,48 @@
+{
+  "path": "verification/dual-v120.png",
+  "format": "PNG",
+  "bytes": 2452880,
+  "sha256": "e9ac33921482c4c7ee7180765d301ab2c6d7626190a7600d0aa9757bafb7bbf4",
+  "model_requested": "gpt-image-2.6-flare",
+  "response_kind": "b64_json",
+  "mcp_version": "1.2.0",
+  "request_id": null,
+  "attachment_capability": "multipart_image_edits",
+  "input_image_ids": [],
+  "input_image_bindings": [],
+  "input_image_records": [
+    {
+      "asset_id": "one",
+      "source": null,
+      "license": null,
+      "path": "verification/reference-one.png",
+      "sha256": "8b6041938b39e54f5a481efd0eb667f4ff72d017ee4bd83690292041a70bd7c3"
+    },
+    {
+      "asset_id": "two",
+      "source": null,
+      "license": null,
+      "path": "verification/reference-two.png",
+      "sha256": "4886083dbc03400b3c1ec4889e75c7692d8627a9d6ca028e876601b6626e0fbc"
+    }
+  ],
+  "transmission": {
+    "method": "POST",
+    "endpoint": "http://127.0.0.1:8317/v1/images/edits",
+    "content_type": "multipart/form-data",
+    "image_field": "image",
+    "image_count": 2
+  },
+  "request_payload": {
+    "model": "gpt-image-2.6-flare",
+    "prompt": "Reproduce both supplied graphic designs as two separate enamel pins on one linen background. Preserve their exact colors, shapes and lettering.",
+    "n": 1,
+    "size": "1024x1024"
+  },
+  "model_reported": null,
+  "dimensions": [
+    1024,
+    1024
+  ],
+  "chat_embed": "![Generated image](verification/dual-v120.png)"
+}

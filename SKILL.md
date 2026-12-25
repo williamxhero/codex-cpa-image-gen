@@ -5,7 +5,7 @@ description: Generate raster images through the Codex-global local CPA image rou
 
 # Image generation through local CPA
 
-Use the globally registered `cpa_image_gen` MCP tool `generate_image` when it is available. The provider-switch BATs enable this MCP only in CPA mode. When Codex is signed in with an official account, the MCP is disabled, so use the built-in `image_gen` tool instead. Do not try to call a disabled or unavailable backend.
+Use the globally registered `image_gen_cpa` MCP tool `generate_image` when it is available. The provider-switch BATs enable this MCP only in CPA mode. When Codex is signed in with an official account, the MCP is disabled, so use the built-in `image_gen` tool instead. Do not try to call a disabled or unavailable backend.
 
 The tool checks the configured CPA route and exact model before sending one request. A configured `CPA_KEY` is required, but its presence alone does not prove that the active Codex connection is CPA.
 

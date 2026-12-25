@@ -65,7 +65,7 @@ class CpaInlineImageHookTests(unittest.TestCase):
 
     def test_short_server_tool_name_is_accepted(self):
         event = self._event()
-        event["tool_name"] = "cpa_image_gen/generate_image"
+        event["tool_name"] = "image_gen_cpa/generate_image"
         result = target.post_tool_use(event)
         self.assertIn("![CPA 生成图片 1]", result["hookSpecificOutput"]["additionalContext"])
 

@@ -86,6 +86,10 @@ class ImagegenMcpTests(unittest.TestCase):
         self.assertEqual(initialized["result"]["protocolVersion"], "2025-03-26")
         listed = target.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual([x["name"] for x in listed["result"]["tools"]], ["generate_image"])
+        server = initialized["result"]["serverInfo"]["name"]
+        self.assertEqual(server, "image_gen_cpa")
+        tool = listed["result"]["tools"][0]["name"]
+        self.assertIn(f"mcp__{server}__{tool}", initialized["result"]["instructions"])
 
     def test_stdio_server_reads_and_writes_unicode_as_utf8(self):
         script = r'''import json, sys
@@ -135,6 +139,126 @@ target.serve()
         with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
             target.generate_image(prompt, output_path=str(Path(tmp) / "image.png"))
         self.assertEqual(session.post_calls[0][1]["json"]["prompt"], prompt)
+
+    def test_local_reference_uses_one_multipart_edits_request_without_upload_ids(self):
+        session = FakeSession(generated={"model": target.MODEL, "data": [{"b64_json": png_b64()}]})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
+            source = Path(tmp) / "ref.png"
+            Image.new("RGB", (8, 6), (255, 20, 50)).save(source)
+            destination = Path(tmp) / "generated.png"
+            result = target.generate_image("Use reference", output_path=str(destination), input_images=[{"path": str(source), "asset_id": "ref-1"}])
+        self.assertEqual(session.post_calls[0][0], "http://cpa.test/v1/images/edits")
+        arguments = session.post_calls[0][1]
+        self.assertEqual(arguments["data"]["model"], target.MODEL)
+        self.assertEqual(arguments["data"]["prompt"], "Use reference")
+        self.assertEqual([field for field, _ in arguments["files"]], ["image"])
+        self.assertEqual(result["input_image_ids"], [])
+        self.assertEqual(result["input_image_records"][0]["asset_id"], "ref-1")
+        self.assertEqual(result["transmission"]["content_type"], "multipart/form-data")
+        self.assertEqual(len(result["input_image_records"][0]["sha256"]), 64)
+
+    def test_multiple_local_references_are_repeated_multipart_image_fields(self):
+        session = FakeSession(generated={"model": target.MODEL, "data": [{"b64_json": png_b64()}]})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
+            sources = [Path(tmp) / "one.png", Path(tmp) / "two.png"]
+            for source in sources:
+                Image.new("RGB", (8, 6), (255, 20, 50)).save(source)
+            target.generate_image("Combine references", input_images=[{"path": str(path)} for path in sources])
+        self.assertEqual(session.post_calls[0][0], "http://cpa.test/v1/images/edits")
+        self.assertEqual([field for field, _ in session.post_calls[0][1]["files"]], ["image", "image"])
+
+    def test_nonexistent_reference_fails_before_network_request(self):
+        session = FakeSession()
+        with patch.object(target, "_session", return_value=session):
+            with self.assertRaisesRegex(target.ToolError, "does not exist"):
+                target.generate_image("Use reference", input_images=[{"path": "missing-reference.png"}])
+        self.assertEqual(session.post_calls, [])
+
+    def test_invalid_reference_format_fails_before_network_request(self):
+        session = FakeSession()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session):
+            source = Path(tmp) / "broken.png"
+            source.write_bytes(b"this is not an image")
+            with self.assertRaisesRegex(target.ToolError, "could not be decoded"):
+                target.generate_image("Use reference", input_images=[{"path": str(source)}])
+        self.assertEqual(session.post_calls, [])
+
+    def test_persistent_input_ids_are_rejected_without_fallback(self):
+        session = FakeSession()
+        with patch.object(target, "_session", return_value=session):
+            with self.assertRaisesRegex(target.ToolError, "does not provide persistent image IDs"):
+                target.generate_image("Use reference", input_image_ids=["abc"])
+        self.assertEqual(session.get_calls, [])
+        self.assertEqual(session.post_calls, [])
+
+    def test_response_selection_per_call(self):
+        data = png_b64()
+        uri = "data:image/png;base64," + data
+        url = "https://cdn.example.org/result?signature=private"
+        cases = [
+            ({"url": url, "b64_json": data}, "b64_json"),
+            ({"url": uri}, "url:data_uri"),
+            ({"b64_json": uri}, "b64_json:data_uri"),
+            ({"b64_json": None, "url": url}, "url:https"),
+        ]
+        session = FakeSession()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(target, "_session", return_value=session), \
+                patch.object(target, "_ImageConnection") as client:
+            response = client.return_value.getresponse.return_value.__enter__.return_value
+            response.status, response.length = 200, None
+            response.read.return_value = base64.b64decode(data)
+            for i, (item, expected) in enumerate(cases):
+                session.generated = {"data": [item]}
+                result = target.generate_image("test", output_path=str(Path(tmp) / f"{i}.png"))
+                self.assertEqual(result["response_kind"], expected)
+                self.assertNotIn("signature", repr(result))
+                self.assertEqual(result["image_bytes"], base64.b64decode(data))
+            self.assertEqual(len(session.post_calls), len(cases))
+            client.return_value.request.assert_called_once_with(
+                "GET", "/result?signature=private", headers={"Accept": "image/*"})
+
+    def test_unsafe_or_unknown_response_fails_closed(self):
+        for item in ({"url": "http://private"}, {"url": "https://private@cdn.test/"},
+                     {"url": "data:text/html;base64,private"}, {"private": "x"},
+                     {"url": {"token": "private"}}, {"b64_json": "!!", "url": "https://private"}):
+            with self.assertRaises(target.ToolError) as error:
+                target._image_result({"data": [item]})
+            self.assertNotIn("private", str(error.exception))
+        with patch.dict("os.environ", {"CPA_IMAGE_FAKE_IP": "1"}):
+            for addr in ("127.0.0.1", "::1", "192.168.0.1", "169.254.169.254", "224.0.0.1"):
+                self.assertFalse(target._allowed_address("cdn.example.org", addr))
+            self.assertFalse(target._allowed_address("198.18.1.1", "198.18.1.1"))
+            self.assertTrue(target._allowed_address("cdn.example.org", "198.18.1.1"))
+        with patch.dict("os.environ", {"CPA_IMAGE_FAKE_IP": "0"}):
+            self.assertFalse(target._allowed_address("cdn.example.org", "198.18.1.1"))
+
+    def test_real_http_parser_content_length_and_chunked(self):
+        raw = base64.b64decode(png_b64())
+        fixed = f"Content-Length: {len(raw)}\r\n\r\n".encode()
+        chunked = b"Transfer-Encoding: chunked\r\n\r\n"
+        with patch.object(target, "_ImageConnection") as client:
+            for body in (fixed + raw, chunked + b"%x\r\n" % len(raw) + raw + b"\r\n0\r\n\r\n",
+                         fixed + raw[:-1]):
+                sock = client.return_value
+                sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\n" + body)
+                response = target.http.client.HTTPResponse(sock)
+                response.begin()
+                sock.getresponse.return_value = response
+                if body == fixed + raw[:-1]:
+                    with self.assertRaisesRegex(target.ToolError, "incomplete"):
+                        target._download_image("https://cdn.example.org/result")
+                else:
+                    self.assertEqual(target._download_image("https://cdn.example.org/result"), raw)
+
+    def test_download_error_no_retry_or_url_in_error(self):
+        with patch.object(target, "_ImageConnection") as client:
+            response = client.return_value.getresponse.return_value.__enter__.return_value
+            for status, length in [(302, None), (403, None), (200, target.MAX_DOWNLOAD + 1)]:
+                response.status, response.length = status, length
+                with self.assertRaises(target.ToolError) as error:
+                    target._download_image("https://cdn.example.org/image?secret=private")
+                self.assertNotIn("private", str(error.exception))
+            response.read.assert_not_called()
 
     def test_unavailable_route_sends_no_generation(self):
         session = FakeSession(models=[{"id": "another-model"}])
