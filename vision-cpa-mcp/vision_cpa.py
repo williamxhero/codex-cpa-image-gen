@@ -21,8 +21,10 @@ from urllib.parse import urlparse
 from PIL import Image
 
 if __package__:
+    from . import vision_checks as technical
     from . import vision_local as local
 else:
+    import vision_checks as technical
     import vision_local as local
 
 
@@ -125,6 +127,7 @@ def _read_image(path: Path) -> tuple[dict, bytes, Image.Image]:
                 raise ValueError("Unsupported format or size")
             image.load()
             image_format = image.format
+            mode, bands = image.mode, list(image.getbands())
             width, height = image.size
             rgb, metrics = local.measure(image)
     except Exception as exc:
@@ -134,6 +137,8 @@ def _read_image(path: Path) -> tuple[dict, bytes, Image.Image]:
         "path": str(path.resolve()),
         "sha256": digest(raw),
         "mime": mime,
+        "source_mode": mode, "channels": bands, "format": image_format,
+        "ahash": technical.ahash(rgb),
         "width": width,
         "height": height,
         "bytes": len(raw), "metrics": metrics,
@@ -329,7 +334,7 @@ def _parse(raw, receipt, validator):
 
 
 def analyze_image(prompt=None, input_images=None, schema=None, output_path=None, evidence_dir=None,
-                  model=None, timeout=120, *, mode="full", ocr="auto", expected_text=None) -> dict:
+                  model=None, timeout=120, *, mode="full", ocr="auto", expected_text=None, checks=None) -> dict:
     """Measure ordered files, optionally ask CPA about content, and return one receipt.
 
     local skips CPA entirely. expected_text compares against each OCR candidate.
@@ -348,6 +353,8 @@ def analyze_image(prompt=None, input_images=None, schema=None, output_path=None,
         if isinstance(prompt, str):
             receipt["prompt_sha256"] = digest(prompt.encode("utf-8"))
         target = _destination(output_path, evidence_dir)
+        if checks is not None and mode != "local":
+            raise VisionError("invalid_options", "Technical checks require mode=local. CPA was not called.")
         if mode not in ("local", "full") or ocr not in ("auto", "off", "required"):
             raise VisionError("invalid_options", "Invalid mode or ocr option.")
         if expected_text is not None and (not isinstance(expected_text, str) or ocr == "off"):
@@ -374,6 +381,7 @@ def analyze_image(prompt=None, input_images=None, schema=None, output_path=None,
             meta.update(order=order, ocr={"status": "off" if ocr == "off" else "not_run"})
             if previous is not None:
                 meta["vs_previous"] = local.compare(previous, rgb, items[-1]["sha256"] == meta["sha256"])
+                meta["hamming_to_previous"] = (int(items[-1]["ahash"], 16) ^ int(meta["ahash"], 16)).bit_count()
             previous = rgb
             items.append(meta)
             if ocr != "off":
@@ -387,6 +395,15 @@ def analyze_image(prompt=None, input_images=None, schema=None, output_path=None,
                 raise VisionError("ocr_failed", "Required local OCR failed. See input_images.")
         if mode == "local":
             result = {"images_analyzed": len(items)}
+            if checks is not None:
+                try:
+                    rows = technical.run(items, checks)
+                except ValueError as exc:
+                    raise VisionError("invalid_checks", str(exc)) from exc
+                if any(row["status"] == "error" for row in rows):
+                    receipt["checks"] = rows
+                    raise VisionError("check_failed", "One or more checks blocked. See checks by index.")
+                result["checks"] = rows
         else:
             payload = _request_payload(prompt, receipt["model_requested"], encoded, schema, items)
             receipt["request_sha256"] = digest(encode(payload))
@@ -412,9 +429,10 @@ def analyze_image(prompt=None, input_images=None, schema=None, output_path=None,
 
 TOOL = {
     "name": "analyze_image",
-    "description": "Use local for offline measurements and Windows Chinese OCR. Full requires prompt and sends images to CPA for content only. Read file facts from input_images.",
+    "description": "Use mode=local for Windows Chinese OCR and offline checks (ahash, crop, diff, colors, visibility, motion, ink, texture, mask_sets, scene_texture, contrast, silhouette, distribution, flatness, object_metrics). Set ocr=off for measurements alone. Full requires prompt and sends images to CPA for content only. Read file facts from input_images.",
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
         "prompt": {"type": "string"},
+        "checks": technical.CHECKS,
         "mode": {"enum": ["full", "local"], "default": "full"},
         "ocr": {"enum": ["auto", "off", "required"], "default": "auto"},
         "expected_text": {"type": "string", "description": "Compare with each image locally."},
