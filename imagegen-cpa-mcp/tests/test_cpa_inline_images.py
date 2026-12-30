@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import tempfile
 import unittest
@@ -72,9 +73,8 @@ class CpaInlineImageHookTests(unittest.TestCase):
     def test_dispatch_log_records_tool_name_without_prompt(self):
         event = self._event()
         with patch("sys.argv", ["cpa_inline_images.py", "post-tool-use"]), patch(
-            "sys.stdin"
-        ) as stdin:
-            stdin.read.return_value = json.dumps(event)
+            "sys.stdin", io.StringIO(json.dumps(event))
+        ):
             self.assertEqual(target.main(), 0)
         log = target._event_log_path()
         self.assertTrue(log.is_file())
@@ -90,6 +90,43 @@ class CpaInlineImageHookTests(unittest.TestCase):
         self.assertIn("![CPA 生成图片 1]", result["hookSpecificOutput"]["additionalContext"])
         saved = list(self.preview.glob("cpa-*.png"))
         self.assertEqual(saved[0].read_bytes(), PNG_BYTES)
+
+    def test_nested_json_mcp_wrappers_are_recursively_unwrapped(self):
+        source = Path(self.temp.name) / "中文图片.png"
+        source.write_bytes(PNG_BYTES)
+        inner = {"content": [{"type": "text", "text": json.dumps({"path": str(source)})}]}
+        wrapped = {"content": [{"type": "text", "text": json.dumps(inner, ensure_ascii=False)}]}
+        result = target.post_tool_use(self._event(wrapped))
+        self.assertIn("![CPA 生成图片 1]", result["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(list(self.preview.glob("cpa-*.png"))[0].read_bytes(), PNG_BYTES)
+
+    def test_main_reads_and_writes_utf8_bytes_independent_of_console_encoding(self):
+        event = self._event()
+
+        class BinaryInput:
+            buffer = io.BytesIO(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+
+        class BinaryOutput:
+            def __init__(self):
+                self.buffer = io.BytesIO()
+
+        output = BinaryOutput()
+        with patch("sys.argv", ["cpa_inline_images.py", "post-tool-use"]), patch(
+            "sys.stdin", BinaryInput()
+        ), patch("sys.stdout", output):
+            self.assertEqual(target.main(), 0)
+        decoded = json.loads(output.buffer.getvalue().decode("utf-8"))
+        self.assertIn("additionalContext", decoded["hookSpecificOutput"])
+
+    def test_preview_exception_fails_open_and_records_diagnostic(self):
+        event = self._event()
+        with patch.object(target, "post_tool_use", side_effect=OSError("disk unavailable")), patch(
+            "sys.argv", ["cpa_inline_images.py", "post-tool-use"]
+        ), patch("sys.stdin", io.StringIO(json.dumps(event))), patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(target.main(), 0)
+        self.assertEqual(json.loads(output.getvalue()), {"continue": True})
+        records = target._event_log_path().read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any('preview-error:OSError' in row for row in records))
 
     def test_unavailable_preview_is_logged_without_blocking(self):
         event = self._event({"content": [{"type": "text", "text": json.dumps({"path": "missing.png", "format": "PNG", "bytes": len(PNG_BYTES)})}]})

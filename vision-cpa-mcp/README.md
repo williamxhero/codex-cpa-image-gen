@@ -36,6 +36,10 @@ Register this command in the MCP client:
 
 For full visual analysis, configure `CPA_KEY` in the MCP process environment. The default CPA URL is `http://127.0.0.1:8317`. Override it with `CPA_BASE_URL` when needed. Local mode does not read the CPA key or call CPA.
 
+Full-mode calls have no local HTTP or bridge wait deadline. The bridge waits for the MCP response and the MCP waits for CPA, leaving retry and completion timing to CPA. A user cancellation or a real transport failure can still end a call. If CPA never completes or disconnects, the caller can remain waiting indefinitely.
+
+The `list_review_models` tool performs an authenticated live `GET /v1/models` request and returns the ordered model IDs plus the raw response. It does not substitute a configured or cached model list. The `review_text` tool accepts `model` and `prompt`, sends one isolated text-only JSON review without images or conversation history, and returns a receipt aligned with full image analysis, including prompt and request hashes and the raw provider response. Both tools require `CPA_KEY` and fail closed on transport, provider, or response errors.
+
 ## Modes
 
 Local measurements and OCR run with no CPA network request:

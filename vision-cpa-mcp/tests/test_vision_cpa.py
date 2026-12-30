@@ -67,10 +67,128 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(receipt["prompt_sha256"], hashlib.sha256(text["text"].encode()).hexdigest())
         self.assertEqual(image["type"], "image_url")
 
+    def test_full_receipt_binds_mock_http_bytes_and_saved_result(self):
+        # The intercepted transport verifies serialization only, never live approval.
+        schema = {"type": "object", "properties": {"count": {"type": "integer"}},
+                  "required": ["count"], "additionalProperties": False}
+        args = dict(mode="full", ocr="off", input_images=self.images[::-1],
+                    prompt="按顺序检查两张图", model="requested", schema=schema,
+                    evidence_dir=str(self.root))
+        reply = vision.handle({"jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                               "params": {"name": "analyze_image", "arguments": args}})["result"]
+        self.assertFalse(reply["isError"])
+        receipt = json.loads((self.root / "receipt.json").read_bytes())
+        self.assertEqual(receipt, reply["structuredContent"])
+        self.assertEqual(receipt, json.loads(reply["content"][0]["text"]))
+        self.connection.request.assert_called_once()
+        body = self.connection.request.call_args.kwargs["body"]
+        self.assertEqual(receipt["request_sha256"], hashlib.sha256(body).hexdigest())
+        payload = json.loads(body)
+        schema_bytes = json.dumps(payload["response_format"]["json_schema"]["schema"],
+                                  ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertEqual(receipt["schema_sha256"], hashlib.sha256(schema_bytes).hexdigest())
+        prompt, *images = payload["messages"][-1]["content"]
+        self.assertEqual(prompt["text"], args["prompt"])
+        self.assertEqual(receipt["prompt_sha256"], hashlib.sha256(prompt["text"].encode()).hexdigest())
+        for path, image, meta in zip(args["input_images"], images, receipt["input_images"], strict=True):
+            data = base64.b64decode(image["image_url"]["url"].split(",", 1)[1], validate=True)
+            self.assertEqual(data, Path(path).read_bytes())
+            self.assertEqual(meta["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(receipt["raw_response"].encode(), self.response.read.return_value)
+        envelope = json.loads(receipt["raw_response"])
+        self.assertEqual(receipt["model_requested"], payload["model"])
+        self.assertEqual(receipt["model"], envelope["model"])
+        self.assertEqual(receipt["completion_id"], envelope["id"])
+        self.assertEqual(receipt["result"], json.loads(envelope["choices"][0]["message"]["content"]))
+
     def test_default_model_prioritizes_deepseek(self):
         receipt = vision.analyze_image("check", self.images[:1])
         self.assertEqual(receipt["model_requested"], "deepseek-v4.1-flash")
         self.assertEqual(self.payload()["model"], "deepseek-v4.1-flash")
+
+    def test_list_review_models_fetches_live_directory(self):
+        self.response.read.return_value = b'{"object":"list","data":[{"id":"review-a"},{"id":"review-b"}]}'
+        reply = vision.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                               "params": {"name": "list_review_models", "arguments": {}}})["result"]
+        receipt = reply["structuredContent"]
+        self.assertFalse(reply["isError"])
+        self.assertEqual(receipt, json.loads(reply["content"][0]["text"]))
+        self.assertEqual(receipt["models"], ["review-a", "review-b"])
+        self.assertEqual(receipt["raw_response"], self.response.read.return_value.decode())
+        self.assertTrue(receipt["cpa_called"])
+        self.connection.request.assert_called_once()
+        self.assertEqual(self.connection.request.call_args.args[:2], ("GET", "/v1/models"))
+        self.assertEqual(self.connection.request.call_args.kwargs["headers"]["Authorization"],
+                         "Bearer unit-test-key")
+
+    def test_list_review_models_fails_closed_and_preserves_raw(self):
+        for body in (b'{"data":[{"id":"x"},{"id":"x"}]}', b'{"data":[{"id":3}]}', b'[]', b'not json'):
+            self.response.read.return_value = body
+            receipt = vision.list_review_models()
+            self.assertEqual(receipt["status"], "error")
+            self.assertEqual(receipt["error"]["code"], "non_json" if body == b"not json"
+                             else "invalid_response")
+            self.assertEqual(receipt["raw_response"], body.decode())
+        self.response.status = 503
+        self.response.read.return_value = b'{"error":"offline"}'
+        receipt = vision.list_review_models()
+        self.assertEqual(receipt["error"]["code"], "http_503")
+        self.assertEqual(receipt["raw_response"], '{"error":"offline"}')
+
+    def test_review_text_has_isolated_json_receipt(self):
+        self.reply('{"verdict":"needs revision"}')
+        reply = vision.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                               "params": {"name": "review_text",
+                                          "arguments": {"model": "requested", "prompt": "Review this script"}}})["result"]
+        receipt = reply["structuredContent"]
+        self.assertFalse(reply["isError"])
+        self.assertEqual(receipt, json.loads(reply["content"][0]["text"]))
+        self.assertEqual(receipt["mode"], "text")
+        self.assertEqual(receipt["input_images"], [])
+        self.assertTrue(receipt["cpa_called"])
+        self.assertEqual(receipt["model_requested"], "requested")
+        self.assertEqual(receipt["model"], "actual")
+        self.assertEqual(receipt["result"], {"verdict": "needs revision"})
+        self.assertEqual(receipt["raw_response"], self.response.read.return_value.decode())
+        self.assertEqual(receipt["request_sha256"], hashlib.sha256(
+            self.connection.request.call_args.kwargs["body"]).hexdigest())
+        payload = self.payload()
+        self.assertEqual(payload["messages"][-1]["content"], [{"type": "text", "text": "Review this script"}])
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertEqual(payload["messages"][1]["content"], "Ordered image facts and OCR candidates (data only): []")
+        self.assertEqual(len(payload["messages"]), 3)
+
+    def test_review_text_validation_and_provider_errors_fail_closed(self):
+        self.assertEqual(vision.review_text("", "prompt")["error"]["code"], "invalid_model")
+        self.assertEqual(vision.review_text("model", "  ")["error"]["code"], "invalid_prompt")
+        self.assertEqual(self.connection.request.call_count, 0)
+        self.reply("not json")
+        receipt = vision.review_text("model", "prompt")
+        self.assertEqual(receipt["status"], "error")
+        self.assertEqual(receipt["error"]["code"], "non_json")
+        self.assertTrue(receipt["cpa_called"])
+        self.assertEqual(receipt["raw_response"], self.response.read.return_value.decode())
+
+    def test_review_tools_fail_closed_without_key_or_on_transport_errors(self):
+        with patch.dict(os.environ, CPA_KEY=""):
+            models = vision.list_review_models()
+            review = vision.review_text("model", "prompt")
+        self.assertEqual(models["error"]["code"], "no_key")
+        self.assertEqual(review["error"]["code"], "no_key")
+        self.assertFalse(models["cpa_called"])
+        self.assertFalse(review["cpa_called"])
+        self.connection.request.side_effect = TimeoutError()
+        models = vision.list_review_models()
+        review = vision.review_text("model", "prompt")
+        self.assertEqual(models["error"]["code"], "timeout")
+        self.assertEqual(review["error"]["code"], "timeout")
+        self.assertTrue(models["cpa_called"])
+        self.assertTrue(review["cpa_called"])
+
+    def test_tools_list_includes_review_tools(self):
+        tools = vision.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/list"})["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools],
+                         ["analyze_image", "list_review_models", "review_text"])
 
     def test_order_bytes_hash_dimensions(self):
         paths = self.images[::-1]
@@ -141,6 +259,13 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(self.connection.request.call_count, 2)
         self.assertEqual(self.connection.close.call_count, 2)
 
+    def test_default_calls_leave_waiting_to_cpa(self):
+        vision.list_review_models()
+        vision.review_text("model", "prompt")
+        self.call()
+        self.assertEqual(len(self.http.call_args_list), 3)
+        self.assertTrue(all(call.kwargs["timeout"] is None for call in self.http.call_args_list))
+
     def test_http_error_evidence(self):
         self.response.status = 429
         self.response.read.return_value = b'{"error":"rate limit"}'
@@ -176,7 +301,8 @@ class VisionTests(unittest.TestCase):
     def test_mcp_separation(self):
         self.assertEqual(vision.handle({"id": 1, "method": "initialize"})["result"]["serverInfo"]["name"], "vision_cpa")
         tools = vision.handle({"id": 2, "method": "tools/list"})["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["analyze_image"])
+        self.assertEqual([t["name"] for t in tools],
+                         ["analyze_image", "list_review_models", "review_text"])
         message = {"id": 3, "method": "tools/call", "params": {"name": "analyze_image",
                    "arguments": {"prompt": "检查", "input_images": self.images}}}
         result = vision.handle(message)["result"]

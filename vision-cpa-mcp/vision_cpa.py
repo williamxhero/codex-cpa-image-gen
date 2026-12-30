@@ -292,6 +292,100 @@ def _request(payload, key, timeout, receipt):
         connection.close()
 
 
+def _get_models(timeout, receipt):
+    key = _key()
+    host, port, prefix, secure = _base_url()
+    connection_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+    connection = connection_cls(host, port, timeout=timeout)
+    try:
+        receipt["cpa_called"] = True
+        receipt["request_timestamp"] = _timestamp()
+        connection.request("GET", prefix + "/v1/models",
+                           headers={"Authorization": "Bearer " + key, "Accept": "application/json"})
+        response = connection.getresponse()
+        receipt["http_status"] = response.status
+        for name in CORRELATION_HEADERS:
+            value = response.getheader(name)
+            if value:
+                receipt.update(correlation_id=value, correlation_header=name)
+                break
+        body = response.read(2_000_001)
+        if len(body) > 2_000_000:
+            raise VisionError("oversize_response", "CPA response exceeded the 2 MB safety limit.")
+        if key.encode() in body or key in receipt["correlation_id"]:
+            receipt["correlation_id"] = "unavailable"
+            raise VisionError("unsafe_response", "CPA echoed credentials. Response withheld.")
+        try:
+            raw = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            receipt["raw_response_base64"] = base64.b64encode(body).decode("ascii")
+            raise VisionError("invalid_encoding", "CPA response was not UTF-8.") from exc
+        receipt["raw_response"] = raw
+        if response.status != 200:
+            raise VisionError(f"http_{response.status}", f"CPA returned HTTP {response.status}.")
+        envelope = _strict_json(raw)
+        rows = envelope.get("data") if isinstance(envelope, dict) else None
+        if not isinstance(rows, list):
+            raise VisionError("invalid_response", "Expected a model directory data array.")
+        models = [row.get("id") for row in rows if isinstance(row, dict)]
+        if (len(models) != len(rows) or any(not isinstance(name, str) or not name.strip() for name in models)
+                or len(set(models)) != len(models)):
+            raise VisionError("invalid_response", "Expected unique non-empty model IDs.")
+        return models
+    except TimeoutError as exc:
+        raise VisionError("timeout", "CPA request timed out. Outcome is unknown.") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise VisionError("connection_error", "CPA transport failed. Outcome is unknown.") from exc
+    finally:
+        connection.close()
+
+
+def list_review_models(timeout=None):
+    """Fetch the current CPA model directory and preserve its raw response."""
+    receipt = dict(mode="models", status="error", cpa_called=False, call_id=str(uuid.uuid4()),
+                   timestamp=_timestamp(), request_timestamp="unavailable", correlation_id="unavailable",
+                   raw_response=None)
+    try:
+        receipt["models"] = _get_models(timeout, receipt)
+        receipt["status"] = "ok"
+    except VisionError as exc:
+        receipt["error"] = {"code": exc.code, "message": exc.message}
+    except TimeoutError:
+        receipt["error"] = {"code": "timeout", "message": "CPA request timed out. Outcome is unknown."}
+    except (OSError, http.client.HTTPException):
+        receipt["error"] = {"code": "connection_error", "message": "CPA transport failed. Outcome is unknown."}
+    return receipt
+
+
+def review_text(model, prompt, timeout=None):
+    """Run an isolated JSON text review with the same receipt contract as full image calls."""
+    receipt = {
+        "mode": "text", "cpa_called": False, "status": "error", "timestamp": _timestamp(),
+        "request_timestamp": "unavailable", "call_id": str(uuid.uuid4()), "correlation_id": "unavailable",
+        "completion_id": "unavailable", "model": "unavailable",
+        "model_requested": model.strip() if isinstance(model, str) else "",
+        "prompt_sha256": digest(prompt.encode("utf-8")) if isinstance(prompt, str) else None,
+        "request_sha256": None, "input_images": [], "raw_response": None,
+    }
+    try:
+        if not isinstance(model, str) or not model.strip():
+            raise VisionError("invalid_model", "Expected a non-empty model name.")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20_000:
+            raise VisionError("invalid_prompt", "Expected 1 to 20,000 characters of non-blank text.")
+        payload = _request_payload(prompt, model.strip(), [], None, [])
+        receipt["request_sha256"] = digest(encode(payload))
+        raw = _request(payload, _key(), timeout, receipt)
+        receipt["result"] = _parse(raw, receipt, None)
+        receipt["status"] = "ok"
+    except VisionError as exc:
+        receipt["error"] = {"code": exc.code, "message": exc.message}
+    except TimeoutError:
+        receipt["error"] = {"code": "timeout", "message": "CPA request timed out. Outcome is unknown."}
+    except (OSError, http.client.HTTPException):
+        receipt["error"] = {"code": "connection_error", "message": "CPA transport failed. Outcome is unknown."}
+    return receipt
+
+
 def _parse(raw, receipt, validator):
     try:
         envelope = _strict_json(raw)
@@ -334,7 +428,7 @@ def _parse(raw, receipt, validator):
 
 
 def analyze_image(prompt=None, input_images=None, schema=None, output_path=None, evidence_dir=None,
-                  model=None, timeout=120, *, mode="full", ocr="auto", expected_text=None, checks=None) -> dict:
+                  model=None, timeout=None, *, mode="full", ocr="auto", expected_text=None, checks=None) -> dict:
     """Measure ordered files, optionally ask CPA about content, and return one receipt.
 
     local skips CPA entirely. expected_text compares against each OCR candidate.
@@ -445,6 +539,21 @@ TOOL = {
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
 }
 
+REVIEW_TOOLS = [
+    {"name": "list_review_models",
+     "description": "Fetch the live CPA model directory. This performs an authenticated GET to /v1/models.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False,
+                     "openWorldHint": True}},
+    {"name": "review_text",
+     "description": "Send an isolated prompt with no images or conversation history and return a JSON review with its full CPA receipt.",
+     "inputSchema": {"type": "object", "additionalProperties": False,
+                     "properties": {"model": {"type": "string"}, "prompt": {"type": "string"}},
+                     "required": ["model", "prompt"]},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False,
+                     "openWorldHint": True}},
+]
+
 
 def handle(message: dict) -> dict | None:
     method, request_id = message.get("method"), message.get("id")
@@ -456,15 +565,25 @@ def handle(message: dict) -> dict | None:
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": [TOOL]}}
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": [TOOL, *REVIEW_TOOLS]}}
     if method == "tools/call":
         params = message.get("params") or {}
-        if params.get("name") != TOOL["name"]:
+        name = params.get("name")
+        if name not in (TOOL["name"], *(tool["name"] for tool in REVIEW_TOOLS)):
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Unknown tool."}}
         args = params.get("arguments", {})
-        if not isinstance(args, dict) or args.keys() - TOOL["inputSchema"]["properties"].keys():
+        schemas = {TOOL["name"]: TOOL["inputSchema"],
+                   **{tool["name"]: tool["inputSchema"] for tool in REVIEW_TOOLS}}
+        schema = schemas[name]
+        if (not isinstance(args, dict) or args.keys() - schema["properties"].keys()
+                or any(key not in args for key in schema.get("required", []))):
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Invalid arguments."}}
-        result = analyze_image(**{"prompt": None, "input_images": None, **args})
+        if name == TOOL["name"]:
+            result = analyze_image(**{"prompt": None, "input_images": None, **args})
+        elif name == "list_review_models":
+            result = list_review_models()
+        else:
+            result = review_text(**args)
         return {"jsonrpc": "2.0", "id": request_id, "result": {
             "isError": result["status"] != "ok", "structuredContent": result,
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],

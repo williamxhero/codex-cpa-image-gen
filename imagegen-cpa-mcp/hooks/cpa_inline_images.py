@@ -67,6 +67,7 @@ def _log_event(action: str, event: dict, outcome: str | None = None) -> None:
 
 
 def _json_text_blocks(response: object) -> list[dict]:
+    """Collect image metadata from direct and JSON-encoded MCP wrappers."""
     found: list[dict] = []
     if isinstance(response, dict):
         if response.get("isError") is True or response.get("is_error") is True:
@@ -79,6 +80,7 @@ def _json_text_blocks(response: object) -> list[dict]:
                         parsed = json.loads(item["text"])
                         if isinstance(parsed, dict):
                             found.append(parsed)
+                            found.extend(_json_text_blocks(parsed))
                     except ValueError:
                         pass
                 elif isinstance(item, dict) and item.get("type") == "image":
@@ -89,6 +91,12 @@ def _json_text_blocks(response: object) -> list[dict]:
         result = response.get("result")
         if isinstance(result, dict):
             found.extend(_json_text_blocks(result))
+        # Some MCP wrappers place their result under a content list inside
+        # another result object. Walk only known response containers.
+        for key in ("tool_response", "response", "data"):
+            nested = response.get(key)
+            if isinstance(nested, dict):
+                found.extend(_json_text_blocks(nested))
     return found
 
 
@@ -259,27 +267,48 @@ def stop(event: dict) -> dict:
 
 
 def main() -> int:
+    event: dict = {}
     try:
-        event = json.load(sys.stdin)
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        raw = stream.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8-sig")
+        event = json.loads(raw)
         if not isinstance(event, dict):
             return 0
         action = sys.argv[1] if len(sys.argv) > 1 else ""
         _log_event(action, event, "dispatch")
         result = post_tool_use(event) if action == "post-tool-use" else stop(event) if action == "stop" else {}
         if result:
-            sys.stdout.write(json.dumps(result, ensure_ascii=False))
-            sys.stdout.flush()
+            encoded = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            output = getattr(sys.stdout, "buffer", None)
+            if output is not None:
+                output.write(encoded)
+                output.flush()
+            else:
+                sys.stdout.write(encoded.decode("utf-8"))
+                sys.stdout.flush()
         return 0
     except Exception as exc:
-        # A failed PostToolUse hook should fail visibly rather than silently
-        # claiming that the image was made available inline.
+        # Previewing is best-effort. Never turn a successful generation into
+        # a failed tool call because an optional hook could not run.
         if len(sys.argv) > 1 and sys.argv[1] == "post-tool-use":
             try:
                 _save_unavailable(event if isinstance(event, dict) else {}, f"Hook failed: {type(exc).__name__}")
             except Exception:
                 pass
-            sys.stdout.write(json.dumps({"decision": "block", "reason": "CPA image preview hook failed. Do not claim the generated image was displayed. Explain this exact notice in your final reply: CPA 图片已生成，但自动预览失败，未能在对话中嵌入."}))
-            sys.stdout.flush()
+            try:
+                _log_event("post-tool-use", event if isinstance(event, dict) else {}, f"preview-error:{type(exc).__name__}")
+            except Exception:
+                pass
+            encoded = b'{"continue": true}'
+            output = getattr(sys.stdout, "buffer", None)
+            if output is not None:
+                output.write(encoded)
+                output.flush()
+            else:
+                sys.stdout.write(encoded.decode("ascii"))
+                sys.stdout.flush()
         return 0
 
 
